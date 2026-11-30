@@ -14,6 +14,7 @@ import {
 } from './storage';
 import AdminNotes from './AdminNotes';
 import { classifyMonthDates, deriveQueueStateBefore } from './queueHistory.js';
+import { confirmBars, nextConfirm, unconfirmedChanges, absorbScheduleChange } from './scheduleConfirm.js';
 import LoginScreen from './LoginScreen';
 import MasterScheduleGenerator, { resolveQueue, generateSchedule, buildDefaultAvail, DEFAULT_WDQ_NAMES, DEFAULT_H12Q_NAMES, DEFAULT_H3Q_NAMES } from './MasterScheduleGenerator';
 
@@ -119,6 +120,14 @@ const monthKey = (y, m) => `month-${y}-${pad2(m + 1)}`;
 const effectiveOf = (data) => !data ? {} : (data.currentScheduleGenerated
   ? { ...(data.currentSchedule || {}), ...(data.scheduleOverrides || {}) }
   : (data.masterSchedule || data.schedule || {}));
+// A marketplace swap (or an admin undoing one) changes who works a day in a
+// confirmed month but isn't an edit to flag in yellow or re-confirm, so it's
+// folded into the confirmed baseline as part of the same write.
+const withTradeAbsorbed = (raw, patch) => {
+  if (!raw.currentScheduleGenerated || !raw.scheduleConfirm) return patch;
+  const next = absorbScheduleChange(raw.scheduleConfirm, effectiveOf(raw), effectiveOf({ ...raw, ...patch }));
+  return next === raw.scheduleConfirm ? patch : { ...patch, scheduleConfirm: next };
+};
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function formatDisplayDate(iso) {
@@ -1401,7 +1410,7 @@ function QueueRunOrderSummary({ year, month, doctors, masterOriginal, holidays }
 
 /* ---------------------------------- admin overview ---------------------------------- */
 
-function OverviewTab({ year, month, doctorsWithShifts, hasMasterData, unavailabilityConfirmed, currentScheduleGenerated, scheduleStale, marketplace, unavailability, onGotoTab, onShiftMonth }) {
+function OverviewTab({ year, month, doctorsWithShifts, hasMasterData, unavailabilityConfirmed, currentScheduleGenerated, scheduleConfirmed, scheduleStale, marketplace, unavailability, onGotoTab, onShiftMonth }) {
   const pendingDocs = doctorsWithShifts.filter(d => !unavailabilityConfirmed.includes(d.id));
   const openPosts = marketplace.filter(p => p.status === 'open');
 
@@ -1425,7 +1434,9 @@ function OverviewTab({ year, month, doctorsWithShifts, hasMasterData, unavailabi
     ? { label: 'ยังไม่ได้จัดเวร', tone: 'amber' }
     : scheduleStale
       ? { label: 'จัดแล้ว แต่มีข้อมูลใหม่หลังจากนั้น', tone: 'amber' }
-      : { label: 'จัดเรียบร้อยแล้ว', tone: 'emerald' };
+      : !scheduleConfirmed
+        ? { label: 'จัดแล้ว รอยืนยัน', tone: 'amber' }
+        : { label: 'จัดเรียบร้อยแล้ว', tone: 'emerald' };
 
   const StatusCard = ({ label, tone, value, onClick }) => (
     <button onClick={onClick} className={`text-left rounded-xl border p-3 transition-colors ${tone === 'emerald' ? 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100' : 'border-amber-200 bg-amber-50 hover:bg-amber-100'}`}>
@@ -1499,7 +1510,7 @@ function OverviewTab({ year, month, doctorsWithShifts, hasMasterData, unavailabi
 
 /* ---------------------------------- calendar grid (shared) ---------------------------------- */
 
-function CalendarGrid({ year, month, scheduleData, editable, onAssign, allDoctors, selectableDoctors, holidaySet, unavailability, marketplace, compareTo, highlightDoctorId, originalData, violationDates, hideUnavailableCount = false, manualEditFlagDates = null, compact = false }) {
+function CalendarGrid({ year, month, scheduleData, editable, onAssign, allDoctors, selectableDoctors, holidaySet, unavailability, marketplace, compareTo, highlightDoctorId, originalData, violationDates, hideUnavailableCount = false, changedDates = null, compact = false }) {
   const [editingDate, setEditingDate] = useState(null);
   const getDoctor = (id) => allDoctors.find(d => d.id === id);
   const doctorIndex = (id) => allDoctors.findIndex(d => d.id === id);
@@ -1541,7 +1552,7 @@ function CalendarGrid({ year, month, scheduleData, editable, onAssign, allDoctor
           const isEditing = editingDate === date;
           const compareId = compareTo ? (compareTo[date] || null) : null;
           const diverged = !!(compareTo && compareId && docId !== compareId);
-          const manuallyFlagged = !!(manualEditFlagDates && manualEditFlagDates.has(date));
+          const manuallyFlagged = !!(changedDates && changedDates.has(date));
           const isMine = !!(highlightDoctorId && docId === highlightDoctorId);
           const isViolation = !!(violationDates && violationDates.includes(date));
           const origId = originalData ? (originalData[date] || null) : null;
@@ -1550,7 +1561,7 @@ function CalendarGrid({ year, month, scheduleData, editable, onAssign, allDoctor
           if (unavailDoctors.length) titleParts.push(`ไม่สะดวก: ${unavailDoctors.map(d => d.name).join(', ')}`);
           if (diverged) titleParts.push(`เดิมตามโควต้าเวร: ${getDoctor(compareId)?.name || '-'}`);
           if (traded) titleParts.push(`ขาย/แลกจาก: ${getDoctor(origId)?.name || '-'}`);
-          if (manuallyFlagged) titleParts.push('แก้ไข manual หลังเซฟล่าสุด');
+          if (manuallyFlagged) titleParts.push('เปลี่ยนแปลงจากฉบับก่อนหน้า');
 
           return (
             <div
@@ -1686,15 +1697,12 @@ export default function App() {
   const [scheduleViolations, setScheduleViolations] = useState([]); // dates where all-unavailable fallback was used
   const [scheduleStale, setScheduleStale] = useState(false); // true once inputs changed after the last "จัดเวร"
   const [scheduleOverrides, setScheduleOverrides] = useState({});
-  // Which dates show the yellow "แก้ manual หลัง save ล่าสุด" bar in the
-  // ตารางเวร tab. null = "Save to JPG" has never been clicked for this
-  // month, so nothing is tracked and no bar ever shows. Once non-null,
-  // `dates` accumulates every admin manual-edit within the current "round"
-  // (the span since the flags were last cleared) — saving itself never
-  // clears them, only sets `pendingClear` so the NEXT manual edit (not the
-  // save) wipes the previous round's flags before starting a new one. See
-  // saveCurrentScheduleImage and applyManualAssignCurrent.
-  const [manualEditFlags, setManualEditFlags] = useState(null);
+  // null = the generated schedule is still a DRAFT: only the admin sees it,
+  // no yellow bars, no change notifications, no Save to JPG. Set by the
+  // "ยืนยัน" button to { at, snapshot, prev } (see scheduleConfirm.js), after
+  // which doctors see the schedule and the yellow bars mark whatever changed
+  // since the latest confirm.
+  const [scheduleConfirm, setScheduleConfirm] = useState(null);
   const [unavailability, setUnavailability] = useState({});
   const [unavailabilityConfirmed, setUnavailabilityConfirmed] = useState([]);
   const [activeDoctorIds, setActiveDoctorIds] = useState(null); // null = everyone active
@@ -1747,16 +1755,7 @@ export default function App() {
       const mk = monthKey(year, month);
       const raw = (await getMonthData(mk)) || {};
       const nextCount = (raw.imageSaveCount || 0) + 1;
-      // Yellow-bar tracking: the first-ever save starts an empty round.
-      // Later saves never clear an already-flagged round directly — they
-      // just mark it pendingClear, so the round's flags keep showing until
-      // the NEXT manual edit (not this save) wipes them and starts fresh.
-      const rawFlags = raw.manualEditFlags || null;
-      const nextFlags = rawFlags === null
-        ? { dates: [], pendingClear: false }
-        : (rawFlags.dates.length > 0 ? { ...rawFlags, pendingClear: true } : rawFlags);
-      await setMonthData(mk, { ...raw, imageSaveCount: nextCount, manualEditFlags: nextFlags });
-      setManualEditFlags(nextFlags);
+      await setMonthData(mk, { ...raw, imageSaveCount: nextCount });
       const now = new Date();
       setSaveStamp({
         count: nextCount,
@@ -2018,6 +2017,14 @@ export default function App() {
     return eff;
   }, [currentSchedule, scheduleOverrides]);
 
+  // Generated AND confirmed — the only state in which doctors see the
+  // schedule and the marketplace treats it as the real one. A generated but
+  // unconfirmed (draft) month behaves like an ungenerated one for everyone
+  // except the admin editing it.
+  const schedulePublished = currentScheduleGenerated && !!scheduleConfirm;
+  const yellowBars = useMemo(() => confirmBars(scheduleConfirm, effectiveSchedule), [scheduleConfirm, effectiveSchedule]);
+  const pendingChangeCount = useMemo(() => unconfirmedChanges(scheduleConfirm, effectiveSchedule).size, [scheduleConfirm, effectiveSchedule]);
+
   // Whoever worked the day immediately before day 1 / immediately after the
   // last day, in the NEIGHBORING month's own effective schedule — fetched
   // fresh whenever the viewed month changes, same fresh-read pattern as the
@@ -2103,7 +2110,7 @@ export default function App() {
       if (!data) {
         setMasterSchedule({}); setMasterOriginal({}); setCurrentSchedule({}); setCurrentScheduleGenerated(false); setScheduleStale(false); setScheduleViolations([]);
         setScheduleOverrides({}); setUnavailability(mergedUnavail); setUnavailabilityConfirmed([]); setActiveDoctorIds(null);
-        setMonthQueueSnapshot(null); setManualEditFlags(null);
+        setMonthQueueSnapshot(null); setScheduleConfirm(null);
       } else {
         const master = data.masterSchedule || data.schedule || {}; // data.schedule = legacy fallback
         setMasterSchedule(master);
@@ -2120,7 +2127,7 @@ export default function App() {
         setUnavailabilityConfirmed(data.unavailabilityConfirmed || []);
         setActiveDoctorIds(data.activeDoctorIds !== undefined ? data.activeDoctorIds : null);
         setMonthQueueSnapshot(data.queueStateBeforeGen || null);
-        setManualEditFlags(data.manualEditFlags || null);
+        setScheduleConfirm(data.scheduleConfirm || null);
       }
     })();
   }, [year, month, queueState]);
@@ -2204,14 +2211,6 @@ export default function App() {
 
   const applyManualAssignCurrent = (date, docId) => {
     const oldEff = effectiveSchedule[date] || null;
-    // Yellow-bar tracking: null (never saved yet) stays null — no tracking
-    // until "Save to JPG" has run at least once. Otherwise, this edit joins
-    // the CURRENT round unless a save happened since the round's flags were
-    // last set (pendingClear), in which case this edit starts a fresh round.
-    const nextFlags = manualEditFlags === null ? null : manualEditFlags.pendingClear
-      ? { dates: [date], pendingClear: false }
-      : { dates: manualEditFlags.dates.includes(date) ? manualEditFlags.dates : [...manualEditFlags.dates, date], pendingClear: false };
-    if (nextFlags) setManualEditFlags(nextFlags);
     setScheduleOverrides(prev => {
       const next = { ...prev, [date]: docId || null };
       // Fresh-read-then-merge (saveMonth), not a blind overwrite of the
@@ -2220,10 +2219,12 @@ export default function App() {
       // queueStateBeforeGen, scheduleViolations, ...) on every single
       // manual edit, since setMonthData replaces the whole JSONB column
       // rather than merging it.
-      saveMonth({ scheduleOverrides: next, manualEditFlags: nextFlags });
+      saveMonth({ scheduleOverrides: next });
       return next;
     });
-    if (oldEff !== (docId || null)) {
+    // A draft has no audience yet: nobody is told about edits made before the
+    // admin confirms it.
+    if (scheduleConfirm && oldEff !== (docId || null)) {
       const oldName = oldEff ? getDoctor(oldEff)?.name : 'ว่าง';
       const newName = docId ? getDoctor(docId)?.name : 'ว่าง';
       addNotification(`ตารางเวรวันที่ ${formatDisplayDate(date)} เปลี่ยนจาก ${oldName} เป็น ${newName}`, `🔔 ตารางเวรวันที่ ${formatDisplayDate(date)} เปลี่ยนแล้ว: ${oldName} → ${newName}`);
@@ -2315,6 +2316,7 @@ export default function App() {
     setScheduleOverrides({});
     setCurrentSchedule({});
     setCurrentScheduleGenerated(false);
+    setScheduleConfirm(null);
     setScheduleStale(false);
     // Record, on this month's own record, the queue state this generation
     // actually started from (the one derived from the prior months' real
@@ -2322,7 +2324,7 @@ export default function App() {
     // it to rewind the live pointers, and its debt is what re-opening this
     // month starts from.
     const beforeGen = genQueueState ?? monthQueueSnapshot ?? queueState;
-    await saveMonth({ masterSchedule: nextMaster, masterOriginal: nextOriginal, scheduleOverrides: {}, currentSchedule: {}, currentScheduleGenerated: false, scheduleStale: false, queueStateBeforeGen: beforeGen });
+    await saveMonth({ masterSchedule: nextMaster, masterOriginal: nextOriginal, scheduleOverrides: {}, currentSchedule: {}, currentScheduleGenerated: false, scheduleStale: false, scheduleConfirm: null, queueStateBeforeGen: beforeGen });
     setMonthQueueSnapshot(beforeGen);
     // Persist new queue state. newQueueState.debt already reflects only what
     // was actually consumed this generation (see MasterScheduleGenerator's
@@ -2364,16 +2366,16 @@ export default function App() {
     setCurrentScheduleGenerated(true);
     setScheduleStale(false);
     setScheduleOverrides({});
-    // A freshly generated schedule makes any earlier manual-edit tracking
-    // moot regardless of whether "ล้างตารางเวร" ran first — resetting it
-    // here too (not just there) also closes a real race: clicking "clear"
-    // then "จัดเวร" in quick succession could otherwise let this save's
-    // fresh-read land before the clear's write finished, silently
-    // reintroducing the old flags/count through the merge.
-    setManualEditFlags(null);
-    await saveMonth({ currentSchedule: next, scheduleViolations: violationList, currentScheduleGenerated: true, scheduleStale: false, scheduleOverrides: {}, manualEditFlags: null, imageSaveCount: 0 });
-    const msg = `จัดเวรตารางเวรสำหรับเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว${violationList.length ? ` (มี ${violationList.length} วันที่จัดให้ตรงเงื่อนไขไม่ได้แม้ลองสลับเวรหลายคู่แล้ว — เจ้าของเวรเดิมต้องอยู่แทน)` : ''}`;
-    await addNotification(msg, `🔀 ${msg}`);
+    // scheduleConfirm is deliberately left alone: generating a draft month
+    // keeps it a draft, and re-generating an already-confirmed month keeps it
+    // confirmed — the new result simply shows up as yellow bars against the
+    // latest confirmed version. (imageSaveCount restarts with each generation.)
+    await saveMonth({ currentSchedule: next, scheduleViolations: violationList, currentScheduleGenerated: true, scheduleStale: false, scheduleOverrides: {}, imageSaveCount: 0 });
+    // A draft has no audience yet — doctors are told when the admin confirms.
+    if (scheduleConfirm) {
+      const msg = `จัดเวรตารางเวรสำหรับเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว${violationList.length ? ` (มี ${violationList.length} วันที่จัดให้ตรงเงื่อนไขไม่ได้แม้ลองสลับเวรหลายคู่แล้ว — เจ้าของเวรเดิมต้องอยู่แทน)` : ''}`;
+      await addNotification(msg, `🔀 ${msg}`);
+    }
     showToast('จัดเวรเรียบร้อย');
   };
 
@@ -2468,16 +2470,15 @@ export default function App() {
       });
       const violationList = [...violations].sort();
 
-      // Same "fresh schedule makes old manual-edit tracking moot" reset as
-      // the single-month generator — see generateCurrentSchedule.
-      await setMonthData(mk, { ...raw, currentSchedule: nextSchedule, scheduleViolations: violationList, currentScheduleGenerated: true, scheduleStale: false, scheduleOverrides: {}, manualEditFlags: null, imageSaveCount: 0 });
+      // scheduleConfirm (carried through by ...raw) is left as it was — see
+      // generateCurrentSchedule.
+      await setMonthData(mk, { ...raw, currentSchedule: nextSchedule, scheduleViolations: violationList, currentScheduleGenerated: true, scheduleStale: false, scheduleOverrides: {}, imageSaveCount: 0 });
       if (y === year && m === month) {
         setCurrentSchedule(nextSchedule);
         setScheduleViolations(violationList);
         setCurrentScheduleGenerated(true);
         setScheduleStale(false);
         setScheduleOverrides({});
-        setManualEditFlags(null);
       }
 
       // buildCurrentSchedule only tracks debt for doctors active THIS month —
@@ -2487,7 +2488,7 @@ export default function App() {
       const mergedDebt = { ...debtOut };
       Object.keys(debt).forEach(id => { if (!activeIdSet.has(id) && debt[id]) mergedDebt[id] = debt[id]; });
 
-      perMonth.push({ year: y, month: m, violations: violationList.length, debtOut: mergedDebt });
+      perMonth.push({ year: y, month: m, violations: violationList.length, debtOut: mergedDebt, confirmed: !!raw.scheduleConfirm });
       prevEffective = nextSchedule;
       debt = mergedDebt;
     }
@@ -2495,24 +2496,50 @@ export default function App() {
     return { monthsList, perMonth, finalDebt: debt };
   };
 
+  // "ยืนยัน": the admin has checked the generated schedule (and hand-fixed
+  // whatever the generator couldn't satisfy). The first confirm publishes it
+  // — doctors can see it from then on and are notified — and later confirms
+  // close out a round of edits: the yellow bars keep showing what that round
+  // changed until the schedule is edited again (see scheduleConfirm.js).
+  const confirmSchedule = async () => {
+    // Fresh read: a doctor's swap or another tab may have changed the month
+    // since this one loaded, and the snapshot must be what's really stored.
+    const raw = (await getMonthData(monthKey(year, month))) || {};
+    if (!raw.currentScheduleGenerated) return;
+    const first = !raw.scheduleConfirm;
+    const next = nextConfirm(raw.scheduleConfirm || null, effectiveOf(raw), new Date().toISOString());
+    await saveMonth({ scheduleConfirm: next });
+    setCurrentSchedule(raw.currentSchedule || {});
+    setScheduleOverrides(raw.scheduleOverrides || {});
+    setScheduleConfirm(next);
+    if (first) {
+      const msg = `ตารางเวรเดือน ${THAI_MONTHS[month]} ${year + 543} ยืนยันแล้ว`;
+      await addNotification(msg, `✅ ${msg}`);
+    }
+    showToast(first ? 'ยืนยันตารางเวรแล้ว แพทย์เห็นตารางได้แล้ว' : 'ยืนยันการแก้ไขแล้ว');
+  };
+
   // Manually wipe the current schedule back to its "not generated" default —
   // admin must press "จัดเวร" again to produce a new one.
   const resetCurrentSchedule = async () => {
+    const wasPublished = !!scheduleConfirm;
     setCurrentSchedule({});
     setCurrentScheduleGenerated(false);
     setScheduleViolations([]);
     setScheduleStale(false);
     setScheduleOverrides({});
-    // A cleared schedule is a genuine fresh start — the save counter and the
-    // yellow-bar "since last save" tracking reset along with it, rather than
-    // carrying over counts/flags that refer to a schedule that no longer
-    // exists.
-    setManualEditFlags(null);
-    await saveMonth({ currentSchedule: {}, currentScheduleGenerated: false, scheduleViolations: [], scheduleStale: false, scheduleOverrides: {}, manualEditFlags: null, imageSaveCount: 0 });
-    await addNotification(
-      `ล้างตารางเวรของเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว (ต้องกดจัดเวรใหม่)`,
-      `🗑️ ล้างตารางเวรของเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว`
-    );
+    // A cleared schedule is a genuine fresh start: back to "not generated",
+    // which also drops the confirmed state and its yellow-bar baseline, and
+    // the save counter restarts.
+    setScheduleConfirm(null);
+    await saveMonth({ currentSchedule: {}, currentScheduleGenerated: false, scheduleViolations: [], scheduleStale: false, scheduleOverrides: {}, scheduleConfirm: null, imageSaveCount: 0 });
+    // Only worth telling doctors if they could see the schedule being cleared.
+    if (wasPublished) {
+      await addNotification(
+        `ล้างตารางเวรของเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว (ต้องกดจัดเวรใหม่)`,
+        `🗑️ ล้างตารางเวรของเดือน ${THAI_MONTHS[month]} ${year + 543} แล้ว`
+      );
+    }
     showToast('ล้างตารางเวรแล้ว');
   };
 
@@ -2536,9 +2563,10 @@ export default function App() {
     setScheduleOverrides({});
     setCurrentSchedule({});
     setCurrentScheduleGenerated(false);
+    setScheduleConfirm(null);
     setScheduleViolations([]);
     setScheduleStale(false);
-    await saveMonth({ masterSchedule: {}, masterOriginal: {}, scheduleOverrides: {}, currentSchedule: {}, currentScheduleGenerated: false, scheduleViolations: [], scheduleStale: false, queueStateBeforeGen: null });
+    await saveMonth({ masterSchedule: {}, masterOriginal: {}, scheduleOverrides: {}, currentSchedule: {}, currentScheduleGenerated: false, scheduleViolations: [], scheduleStale: false, scheduleConfirm: null, queueStateBeforeGen: null });
     setMonthQueueSnapshot(null);
 
     // Roll the shared queue pointers back to this month's snapshot — but
@@ -2749,7 +2777,7 @@ export default function App() {
   /* ---------- marketplace ---------- */
 
   const myAssignedDates = (docId) => {
-    const source = currentScheduleGenerated ? effectiveSchedule : masterSchedule;
+    const source = schedulePublished ? effectiveSchedule : masterSchedule;
     return Object.entries(source).filter(([, id]) => id === docId).map(([d]) => d).sort();
   };
 
@@ -2848,11 +2876,12 @@ export default function App() {
     // it's the currently loaded month (so the visible UI updates immediately).
     const patchMonth = async (mk, mutate) => {
       const raw = (await getMonthData(mk)) || {};
-      const patch = mutate(raw);
+      const patch = withTradeAbsorbed(raw, mutate(raw));
       await setMonthData(mk, { ...raw, ...patch });
       if (mk === loadedMonthKey) {
         if ('masterSchedule' in patch) setMasterSchedule(patch.masterSchedule);
         if ('scheduleOverrides' in patch) setScheduleOverrides(patch.scheduleOverrides);
+        if ('scheduleConfirm' in patch) setScheduleConfirm(patch.scheduleConfirm);
         if ('unavailability' in patch) setUnavailability(patch.unavailability);
         if ('unavailabilityConfirmed' in patch) setUnavailabilityConfirmed(patch.unavailabilityConfirmed);
         if ('scheduleStale' in patch) setScheduleStale(patch.scheduleStale);
@@ -2944,11 +2973,12 @@ export default function App() {
     const nextStaleFor = (raw) => raw.currentScheduleGenerated ? true : (raw.scheduleStale || false);
     const patchMonth = async (mk, mutate) => {
       const raw = (await getMonthData(mk)) || {};
-      const patch = mutate(raw);
+      const patch = withTradeAbsorbed(raw, mutate(raw));
       await setMonthData(mk, { ...raw, ...patch });
       if (mk === loadedMonthKey) {
         if ('masterSchedule' in patch) setMasterSchedule(patch.masterSchedule);
         if ('scheduleOverrides' in patch) setScheduleOverrides(patch.scheduleOverrides);
+        if ('scheduleConfirm' in patch) setScheduleConfirm(patch.scheduleConfirm);
         if ('unavailability' in patch) setUnavailability(patch.unavailability);
         if ('scheduleStale' in patch) setScheduleStale(patch.scheduleStale);
       }
@@ -3004,6 +3034,9 @@ export default function App() {
 
   if (!currentUser) return <LoginScreen doctors={doctors} onLogin={(doc) => { setCurrentUser(doc); if (doc.role === 'admin') setActiveTab('overview'); refreshData(); }} />;
   const role = currentUser.role;
+  // Admin always sees the generated schedule (to edit and confirm it); everyone
+  // else only once it has been confirmed.
+  const showSchedule = role === 'admin' ? currentScheduleGenerated : schedulePublished;
   // currentDoctorId is always the logged-in user's own id, regardless of role
   const currentDoctorId = currentUser.id;
 
@@ -3085,7 +3118,7 @@ export default function App() {
             year={year} month={month}
             doctorsWithShifts={doctorsWithShifts} hasMasterData={hasMasterData}
             unavailabilityConfirmed={unavailabilityConfirmed}
-            currentScheduleGenerated={currentScheduleGenerated} scheduleStale={scheduleStale}
+            currentScheduleGenerated={currentScheduleGenerated} scheduleConfirmed={!!scheduleConfirm} scheduleStale={scheduleStale}
             marketplace={marketplace} unavailability={unavailability}
             onGotoTab={setActiveTab} onShiftMonth={shiftMonth}
           />
@@ -3117,6 +3150,29 @@ export default function App() {
                     <CalendarCheck size={14} /> จัดหลายเดือน
                   </button>
                   {currentScheduleGenerated && (
+                    !scheduleConfirm ? (
+                      <button
+                        onClick={() => setConfirmState({ type: 'confirm-schedule', violations: liveViolations.size })}
+                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-3 py-2 rounded-lg transition-colors"
+                      >
+                        <Check size={14} /> ยืนยัน
+                      </button>
+                    ) : pendingChangeCount > 0 ? (
+                      <button
+                        onClick={confirmSchedule}
+                        title="ยืนยันการแก้ไขที่ทำหลังการยืนยันครั้งล่าสุด"
+                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-3 py-2 rounded-lg transition-colors"
+                      >
+                        <Check size={14} /> ยืนยันการแก้ไข
+                        <span className="bg-white/30 text-[10px] font-bold px-1.5 py-0.5 rounded-full leading-none">{pendingChangeCount} วัน</span>
+                      </button>
+                    ) : (
+                      <span className="flex items-center gap-1.5 text-sm font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
+                        <Check size={14} /> ยืนยันแล้ว
+                      </span>
+                    )
+                  )}
+                  {currentScheduleGenerated && (
                     <button
                       onClick={() => setConfirmState({ type: 'clear-current' })}
                       className="flex items-center gap-1.5 text-sm font-medium text-slate-500 hover:text-red-600 hover:bg-red-50 px-3 py-2 rounded-lg transition-colors"
@@ -3126,11 +3182,12 @@ export default function App() {
                   )}
                 </div>
               )}
-              {currentScheduleGenerated && (
+              {showSchedule && (
                 <button
                   onClick={saveCurrentScheduleImage}
-                  disabled={savingScheduleImage}
-                  className="flex items-center gap-1.5 text-sm font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50 disabled:cursor-wait px-3 py-2 rounded-lg transition-colors border border-teal-200"
+                  disabled={savingScheduleImage || !scheduleConfirm}
+                  title={!scheduleConfirm ? 'ยืนยันตารางเวรก่อน จึงจะบันทึกรูปได้' : undefined}
+                  className="flex items-center gap-1.5 text-sm font-medium text-teal-700 hover:bg-teal-50 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-2 rounded-lg transition-colors border border-teal-200"
                 >
                   <Download size={14} /> {savingScheduleImage ? 'กำลังบันทึก...' : 'Save to JPG'}
                 </button>
@@ -3146,6 +3203,13 @@ export default function App() {
               )}
             </div>
             <p className="text-xs text-slate-400 mb-3 flex items-center gap-1"><Info size={12} /> ตารางนี้จะจัดก็ต่อเมื่อแอดมินกด "จัดเวร" เท่านั้น (ไม่จัดอัตโนมัติ) เพื่อให้รอโควต้าเวรและการแจ้งไม่สะดวกนิ่งก่อน — จำนวนเวรวันธรรมดา/วันหยุดของแต่ละคนจะเท่ากับโควต้าเวร และไม่มีใครอยู่เวรติดกัน{role === 'admin' ? ' คลิกวันที่เพื่อแก้ไขเฉพาะจุดเองได้หลังจัดแล้ว' : ''}</p>
+
+            {role === 'admin' && currentScheduleGenerated && !scheduleConfirm && (
+              <div className="bg-sky-50 border border-sky-200 text-sky-900 text-xs rounded-lg px-3 py-2 mb-4 flex items-start gap-2">
+                <Info size={14} className="mt-0.5 shrink-0" />
+                <span><b>ฉบับร่าง — ยังไม่ได้ยืนยัน</b> แพทย์ยังมองไม่เห็นตารางนี้ และจะไม่มีแจ้งเตือนหรือแถบสีเหลืองระหว่างที่แก้ไข ตรวจดูและแก้ไขเฉพาะจุดให้เรียบร้อย (วันที่ไม่ตรงเงื่อนไขมีสัญลักษณ์ ⚠️) แล้วกด "ยืนยัน" เมื่อพร้อม</span>
+              </div>
+            )}
 
             {role === 'admin' && currentScheduleGenerated && scheduleStale && (
               <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg px-3 py-2 mb-4 flex items-start gap-2">
@@ -3180,8 +3244,10 @@ export default function App() {
               <EmptyState icon={Users} title="ยังไม่มีแพทย์ที่อยู่เวรเดือนนี้" hint="ไปที่แท็บ 'ตั้งค่า' เพื่อเพิ่ม/เลือกแพทย์ที่อยู่เวรเดือนนี้ก่อน" />
             ) : !hasMasterData ? (
               <EmptyState icon={CalendarIcon} title="ยังไม่มีโควต้าเวรของเดือนนี้" hint="ไปที่แท็บ 'โควต้าเวร' เพื่อกำหนดโควต้าเวรก่อน ตารางเวรจะคำนวณจากโควต้าเวรเท่านั้น" />
-            ) : !currentScheduleGenerated ? (
-              <EmptyState icon={Shuffle} title="ยังไม่ได้จัดตารางเวร" hint={role === 'admin' ? 'รอให้ทุกคนแจ้งวันไม่สะดวกและยืนยันครบ (ดูสถานะด้านบน) แล้วกดปุ่ม "จัดเวร" เพื่อเริ่มจัด' : 'รอแอดมินกดจัดเวร'} />
+            ) : !showSchedule ? (
+              currentScheduleGenerated
+                ? <EmptyState icon={Shuffle} title="กำลังจัดตารางเวร" hint="แอดมินกำลังตรวจสอบตารางเวรเดือนนี้ จะแสดงให้เห็นเมื่อแอดมินยืนยันแล้ว" />
+                : <EmptyState icon={Shuffle} title="ยังไม่ได้จัดตารางเวร" hint={role === 'admin' ? 'รอให้ทุกคนแจ้งวันไม่สะดวกและยืนยันครบ (ดูสถานะด้านบน) แล้วกดปุ่ม "จัดเวร" เพื่อเริ่มจัด' : 'รอแอดมินกดจัดเวร'} />
             ) : (
               <>
                 {role === 'admin' && (
@@ -3198,7 +3264,7 @@ export default function App() {
                     violationDates={[...liveViolations]}
                     hideUnavailableCount={savingScheduleImage}
                     compact={savingScheduleImage}
-                    manualEditFlagDates={manualEditFlags ? new Set(manualEditFlags.dates) : null}
+                    changedDates={yellowBars}
                   />
                   {savingScheduleImage && saveStamp && (
                     <p className="text-[10px] text-slate-400 text-center mt-2">
@@ -3206,7 +3272,7 @@ export default function App() {
                     </p>
                   )}
                 </div>
-                {role === 'admin' && <p className="text-xs text-slate-400 mt-2 flex items-center gap-1"><Info size={12} /> แถบสีเหลืองด้านซ้ายของช่อง = วันนี้ถูกแก้ไขเฉพาะจุดด้วยมือ หลังจากกด "Save to JPG" ครั้งล่าสุด (จะหายไปเมื่อแก้ไขรอบใหม่หลังเซฟครั้งถัดไป) · ⚠️ = วันนี้ไม่ตรงเงื่อนไข (อยู่เวรวันที่แจ้งไม่สะดวก หรืออยู่เวรติดกัน) ไม่ว่าจะมาจากตอนจัดเวรหรือแก้ไขเองทีหลัง</p>}
+                {role === 'admin' && <p className="text-xs text-slate-400 mt-2 flex items-center gap-1"><Info size={12} /> แถบสีเหลืองด้านซ้ายของช่อง = วันนี้เปลี่ยนไปจากฉบับก่อนหน้า: ระหว่างที่แก้หลังยืนยัน จะเทียบกับการยืนยันครั้งล่าสุด (แก้กลับเป็นเหมือนเดิมแถบก็หายเอง) และหลังกด "ยืนยันการแก้ไข" แถบของรอบนั้นจะค้างไว้ให้แพทย์เห็นจนกว่าจะมีการแก้ไขครั้งถัดไป (การแลกเวรในตลาดไม่นับ ไม่ขึ้นแถบ) · ⚠️ = วันนี้ไม่ตรงเงื่อนไข (อยู่เวรวันที่แจ้งไม่สะดวก หรืออยู่เวรติดกัน) ไม่ว่าจะมาจากตอนจัดเวรหรือแก้ไขเองทีหลัง</p>}
 
                 {liveViolations.size > 0 && (
                   <div className="mt-3 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 flex items-start gap-2">
@@ -3395,7 +3461,7 @@ export default function App() {
                       if (!date) return <div key={`b-${i}`} />;
                       const marked = (unavailability[currentDoctorId] || []).includes(date);
                       const recurring = marked && isRecurringUnavailable(currentDoctorId, date);
-                      const onDuty = effectiveSchedule[date] === currentDoctorId;
+                      const onDuty = showSchedule && effectiveSchedule[date] === currentDoctorId;
                       const type = dayType(date, holidaySet);
                       return (
                         <button key={date} disabled={currentScheduleGenerated} onClick={() => toggleUnavailable(date)} className={`rounded-lg border p-2 min-h-[56px] text-left transition-colors ${recurring ? 'bg-indigo-50 border-indigo-300' : marked ? 'bg-red-50 border-red-300' : type === 'holiday' ? 'bg-rose-100 border-rose-200 hover:border-teal-300' : 'bg-white border-slate-200 hover:border-teal-300'} ${onDuty ? 'ring-2 ring-offset-1 ring-teal-500' : ''} ${currentScheduleGenerated ? 'cursor-default opacity-80' : ''}`}>
@@ -3478,7 +3544,7 @@ export default function App() {
           <MarketplaceTab
             role={role} currentDoctorId={currentDoctorId} doctors={activeDoctors} getDoctor={getDoctor}
             marketplace={marketplace} myAssignedDates={myAssignedDates} holidaySet={holidaySet}
-            currentScheduleGenerated={currentScheduleGenerated}
+            currentScheduleGenerated={schedulePublished}
             unavailability={unavailability} effectiveSchedule={effectiveSchedule} masterSchedule={masterSchedule}
             year={year} month={month} onShiftMonth={shiftMonth} showToast={showToast}
             createPost={createPost} createBulkSell={createBulkSell} cancelPost={cancelPost} declinePost={declinePost} acceptPost={acceptPost}
@@ -3532,6 +3598,16 @@ export default function App() {
       />
 
       <ConfirmModal
+        open={confirmState?.type === 'confirm-schedule'}
+        title="ยืนยันตารางเวร?"
+        body={`เมื่อยืนยันแล้ว แพทย์ทุกคนจะเห็นตารางเวรเดือน ${THAI_MONTHS[month]} ${year + 543} และได้รับแจ้งเตือน หลังจากนี้ การแก้ไขตารางจะขึ้นแถบสีเหลืองให้เห็นว่าเปลี่ยนไปจากฉบับก่อนหน้า${confirmState?.violations > 0 ? `\n\n⚠️ ตอนนี้ยังมี ${confirmState.violations} วันที่ไม่ตรงเงื่อนไข (สัญลักษณ์ ⚠️ ในปฏิทิน) ต้องการยืนยันเลยหรือแก้ไขก่อน?` : ''}`}
+        confirmLabel={confirmState?.violations > 0 ? 'ยืนยันเลย' : 'ยืนยัน'}
+        danger={confirmState?.violations > 0}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => { setConfirmState(null); confirmSchedule(); }}
+      />
+
+      <ConfirmModal
         open={confirmState?.type === 'clear-current'}
         title="ล้างตารางเวร?"
         body={`ตารางเวรของเดือน ${THAI_MONTHS[month]} ${year + 543} จะกลับไปเป็นค่าเริ่มต้น (ไม่ปรากฏตาราง) จนกว่าจะกดจัดเวรใหม่ การแก้ไขเฉพาะจุดที่เคยทำไว้จะหายไปด้วย — การขาย/แลกเวรที่สำเร็จแล้วจะไม่ถูกยกเลิก เพราะถูกบันทึกลงโควต้าเวรไปแล้ว`}
@@ -3578,7 +3654,9 @@ export default function App() {
               const totalViolations = res.perMonth.reduce((s, r) => s + r.violations, 0);
               const debtCount = Object.keys(res.finalDebt).length;
               const msg = `จัดตารางเวรหลายเดือนสำเร็จ (${res.monthsList.length} เดือน)${totalViolations ? ` มี ${totalViolations} วันจัดให้ตรงเงื่อนไขไม่ได้` : ''}${debtCount ? ` — ยังมี ${debtCount} คนชดเชยไม่ครบภายในช่วงนี้` : ''}`;
-              await addNotification(msg, `🔀 ${msg}`);
+              // Drafts aren't visible to doctors yet; only announce if the run
+              // touched a month they can already see.
+              if (res.perMonth.some(r => r.confirmed)) await addNotification(msg, `🔀 ${msg}`);
               return res;
             } finally {
               setBatchGenerating(false);
@@ -3692,12 +3770,12 @@ function MarketplaceTab({ role, currentDoctorId, doctors, getDoctor, marketplace
   const targetEffectiveSchedule = !swapTargetYM ? {}
     : targetIsLoadedMonth ? sourceEffectiveOrMaster
     : !targetMonthData ? {}
-    : targetMonthData.currentScheduleGenerated
+    : (targetMonthData.currentScheduleGenerated && targetMonthData.scheduleConfirm)
       ? { ...(targetMonthData.currentSchedule || {}), ...(targetMonthData.scheduleOverrides || {}) }
       : (targetMonthData.masterSchedule || targetMonthData.schedule || {});
   const targetScheduleGenerated = !swapTargetYM ? false
     : targetIsLoadedMonth ? currentScheduleGenerated
-    : !!targetMonthData?.currentScheduleGenerated;
+    : !!(targetMonthData?.currentScheduleGenerated && targetMonthData?.scheduleConfirm);
   const targetStillLoading = !!swapTargetYM && !targetIsLoadedMonth && !targetMonthData;
   // Merged view spanning the source month (swapDate lives here) and the
   // target month (swapRequestedDate lives here) — adjacency is plain
@@ -3815,7 +3893,7 @@ function MarketplaceTab({ role, currentDoctorId, doctors, getDoctor, marketplace
       {!currentScheduleGenerated && (
         <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg px-3 py-2 flex items-start gap-2">
           <Info size={14} className="mt-0.5 shrink-0" />
-          ยังไม่ได้จัดตารางเวรของเดือนนี้ วันที่แสดงด้านล่างจึงอิงจากโควต้าเวรไปก่อน หลังแอดมินกดจัดเวรแล้ว วันที่จะเปลี่ยนเป็นวันที่อยู่เวรจริง
+          ตารางเวรของเดือนนี้ยังไม่ได้จัดหรือแอดมินยังไม่ได้ยืนยัน วันที่แสดงด้านล่างจึงอิงจากโควต้าเวรไปก่อน หลังแอดมินยืนยันตารางเวรแล้ว วันที่จะเปลี่ยนเป็นวันที่อยู่เวรจริง
         </div>
       )}
 
