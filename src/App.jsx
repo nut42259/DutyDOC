@@ -32,6 +32,7 @@ const MONTH_ABBR = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct',
 // or surname, so this is the one place that needs the formal version.
 // Keyed by that same short name; supplied directly by the department
 // admin, not derivable from anything already in the database.
+// Includes doctors who have since left, so exports of past months still name them.
 const DOCTOR_FULL_NAME = {
   'กนกอร': 'พญ.กนกอร จ่างจรูญโรจน์',
   'ขนิษฐา': 'พญ.ขนิษฐา เพิ่มทวี',
@@ -106,6 +107,17 @@ const DOCTOR_PALETTE = [
   { bg: 'bg-[#4d6fe3]', soft: 'bg-[#e0eeff]', text: 'text-[#2b439d]', ring: 'ring-[#4d6fe3]', edge: 'border-[#a8bdf2]' }, // indigo
 ];
 const getDoctorColor = (idx) => DOCTOR_PALETTE[idx % DOCTOR_PALETTE.length];
+
+// A doctor who has left the department keeps their row (so past months still
+// show their name, and nobody else's colour moves) but is marked 'retired':
+// no login, no queue, not offered in any picker.
+const isRetired = (d) => d?.role === 'retired';
+// Who takes part in a month: its active doctors, plus a retired one only if
+// that month's saved schedule still has them on it.
+const monthParticipants = (doctors, activeIds, ...schedules) => {
+  const onSchedule = new Set(schedules.flatMap(s => Object.values(s || {})));
+  return doctors.filter(d => isRetired(d) ? onSchedule.has(d.id) : activeIds === null || activeIds.includes(d.id));
+};
 
 /* ---------------------------------- utils ---------------------------------- */
 
@@ -994,7 +1006,7 @@ function DoctorHighlightPicker({ doctors, allDoctors, selectedId, onSelect }) {
   );
 }
 
-function UsageTable({ title, doctors, usage, original }) {
+function UsageTable({ title, doctors, allDoctors, usage, original }) {
   return (
     <div className="mt-6 overflow-x-auto">
       <p className="font-display font-semibold text-sm text-slate-700 mb-2">{title}</p>
@@ -1007,12 +1019,12 @@ function UsageTable({ title, doctors, usage, original }) {
           </tr>
         </thead>
         <tbody>
-          {doctors.map((d, i) => {
+          {doctors.map((d) => {
             const u = usage[d.id] || { weekday: 0, holiday: 0 };
             const o = original ? (original[d.id] || { weekday: 0, holiday: 0 }) : null;
             const wChanged = o && o.weekday !== u.weekday;
             const hChanged = o && o.holiday !== u.holiday;
-            const color = getDoctorColor(i);
+            const color = getDoctorColor(allDoctors.findIndex(x => x.id === d.id));
             return (
               <tr key={d.id} className="border-b border-slate-100">
                 <td className="py-1.5 pr-2 flex items-center gap-1.5"><span className={`w-2 h-2 rounded-full ${color.bg}`} />{d.name}</td>
@@ -1118,8 +1130,18 @@ function nearestBackward(key, name, beforeIdx) {
 // for any leading duplicate that had no predecessor context yet.
 function resolveChain(key, names) {
   const resolved = new Array(names.length).fill(null);
-  for (let i = 0; i < names.length; i++) resolved[i] = nearestForward(key, names[i], i > 0 ? resolved[i - 1] : null);
-  for (let i = names.length - 2; i >= 0; i--) if (resolved[i] == null) resolved[i] = nearestBackward(key, names[i], resolved[i + 1]);
+  // A name that isn't in the loop (someone who has since left, in a past month)
+  // resolves to null and is stepped over, not treated as lost context.
+  let prev = null;
+  for (let i = 0; i < names.length; i++) {
+    resolved[i] = nearestForward(key, names[i], prev);
+    if (resolved[i] != null) prev = resolved[i];
+  }
+  let next = null;
+  for (let i = names.length - 1; i >= 0; i--) {
+    if (resolved[i] == null) resolved[i] = nearestBackward(key, names[i], next);
+    if (resolved[i] != null) next = resolved[i];
+  }
   return resolved;
 }
 
@@ -1214,7 +1236,7 @@ async function findLastRealTurns(year, month, doctors, holidays) {
 // same code MasterScheduleGenerator uses, not a reimplementation) seeded
 // with the CURRENT live queue pointers and debt. This is what makes it
 // genuinely skip-aware — debt-priority draining, per-month active-doctor
-// lists, the ชุติมา 2027+ rotation exclusion — all apply automatically,
+// lists — all apply automatically,
 // because it's the real algorithm, not a guess — while staying immune to
 // any manual edit made to a saved schedule after the fact, since it never
 // reads masterOriginal for months it simulates.
@@ -1266,7 +1288,7 @@ async function findNextTurns(year, month, doctors, holidays) {
     for (let i = 0; i < 24 && remaining.size > 0; i++) {
       const monthData = await getMonthData(monthKey(y, m));
       const activeIds = monthData && monthData.activeDoctorIds !== undefined ? monthData.activeDoctorIds : null;
-      const activeDocs = activeIds === null ? doctors : doctors.filter(d => activeIds.includes(d.id));
+      const activeDocs = doctors.filter(d => !isRetired(d) && (activeIds === null || activeIds.includes(d.id)));
       const avail = buildDefaultAvail({ year: y, month: m, activeDocs });
       const result = generateSchedule({ year: y, month: m, isHoliday, avail, WDQ, H12Q, H3Q, qp, debt });
       const dbt = classifyMonthDates(y, m, isHoliday);
@@ -2113,7 +2135,9 @@ export default function App() {
 
   const holidaySet = new Set(holidays);
   const showToast = (msg, duration = 2500) => { setToast(msg); setTimeout(() => setToast(null), duration); };
-  const activeDoctors = activeDoctorIds === null ? doctors : doctors.filter(d => activeDoctorIds.includes(d.id));
+  const roster = doctors.filter(d => !isRetired(d));
+  const activeDoctors = monthParticipants(doctors, activeDoctorIds, currentSchedule, masterSchedule); // for showing this month
+  const pickableDoctors = activeDoctors.filter(d => !isRetired(d)); // for choosing someone
 
   // The current schedule is intentionally NOT auto-recomputed in the
   // background anymore — admin generates it explicitly (via "จัดเวร") once
@@ -2308,7 +2332,7 @@ export default function App() {
     await updateDoctor(id, { name });
     setDoctors(prev => prev.map(d => d.id === id ? { ...d, name } : d));
   };
-  const updateHolidays = async (next) => { setHolidays(next); await saveConfig({ doctors, holidays: next }); };
+  const updateHolidays = async (next) => { setHolidays(next); await saveConfig({ doctors: roster, holidays: next }); };
 
   const toggleDoctorActive = async (docId) => {
     const base = activeDoctorIds === null ? doctors.map(d => d.id) : activeDoctorIds;
@@ -2553,7 +2577,7 @@ export default function App() {
       // for.
       const monthUnavail = expandRecurringUnavailability(raw.unavailability || {}, queueState?.recurringRules || [], y, m);
       const monthActiveIds = raw.activeDoctorIds !== undefined ? raw.activeDoctorIds : null;
-      const monthActiveDoctors = monthActiveIds === null ? doctors : doctors.filter(d => monthActiveIds.includes(d.id));
+      const monthActiveDoctors = monthParticipants(doctors, monthActiveIds, raw.masterSchedule || raw.schedule);
 
       let boundaryPrevId;
       if (i > 0) {
@@ -3370,14 +3394,14 @@ export default function App() {
             ) : (
               <>
                 {role === 'admin' && (
-                  <DoctorHighlightPicker doctors={activeDoctors} allDoctors={doctors} selectedId={recheckDoctorId} onSelect={setRecheckDoctorId} />
+                  <DoctorHighlightPicker doctors={pickableDoctors} allDoctors={doctors} selectedId={recheckDoctorId} onSelect={setRecheckDoctorId} />
                 )}
                 <div ref={currentScheduleCaptureRef} className="bg-white p-3 rounded-xl">
                   <p className="font-display font-semibold text-slate-800 text-base mb-2 text-center">ตารางเวร — {THAI_MONTHS[month]} {year + 543}</p>
                   <CalendarGrid
                     year={year} month={month} scheduleData={effectiveSchedule}
                     editable={role === 'admin'} onAssign={manualAssignCurrent}
-                    allDoctors={doctors} selectableDoctors={activeDoctors}
+                    allDoctors={doctors} selectableDoctors={pickableDoctors}
                     holidaySet={holidaySet} unavailability={unavailability} marketplace={marketplace}
                     compareTo={currentSchedule} highlightDoctorId={highlightDoctorId}
                     violationDates={[...liveViolations]}
@@ -3422,7 +3446,7 @@ export default function App() {
                   ) : null;
                 })()}
 
-                <UsageTable title="จำนวนเวรที่จัดแล้วเดือนนี้ (จัดจริง / โควต้าเวรล่าสุด)" doctors={activeDoctors} usage={currentUsage} original={masterUsage} />
+                <UsageTable title="จำนวนเวรที่จัดแล้วเดือนนี้ (จัดจริง / โควต้าเวรล่าสุด)" doctors={activeDoctors} allDoctors={doctors} usage={currentUsage} original={masterUsage} />
               </>
             )}
           </div>
@@ -3461,17 +3485,17 @@ export default function App() {
             ) : (
               <>
                 {role === 'admin' && (
-                  <DoctorHighlightPicker doctors={activeDoctors} allDoctors={doctors} selectedId={recheckDoctorId} onSelect={setRecheckDoctorId} />
+                  <DoctorHighlightPicker doctors={pickableDoctors} allDoctors={doctors} selectedId={recheckDoctorId} onSelect={setRecheckDoctorId} />
                 )}
                 <CalendarGrid
                   year={year} month={month} scheduleData={masterSchedule}
                   editable={false}
-                  allDoctors={doctors} selectableDoctors={activeDoctors}
+                  allDoctors={doctors} selectableDoctors={pickableDoctors}
                   holidaySet={holidaySet} unavailability={unavailability} marketplace={null}
                   compareTo={null} highlightDoctorId={highlightDoctorId} originalData={masterOriginal}
                 />
                 <p className="text-xs text-slate-400 mt-3 flex items-center gap-1"><Info size={12} /> ชื่อสีเทาขีดฆ่า = เจ้าของเวรเดิมก่อนขายเวร (ไม่ปรากฏสำหรับการแลกเวร) · ชื่อด้านบน = เจ้าของเวรปัจจุบัน</p>
-                <UsageTable title="จำนวนเวรที่จัดแล้วเดือนนี้ (ปัจจุบัน(เดิมก่อนขายเวร))" doctors={activeDoctors} usage={masterUsage} original={masterOriginalUsage} />
+                <UsageTable title="จำนวนเวรที่จัดแล้วเดือนนี้ (ปัจจุบัน(เดิมก่อนขายเวร))" doctors={activeDoctors} allDoctors={doctors} usage={masterUsage} original={masterOriginalUsage} />
                 {hasMasterData && queueState && (
                   <QueueRunOrderSummary year={year} month={month} doctors={doctors} masterOriginal={masterOriginal} holidays={holidays} />
                 )}
@@ -3493,6 +3517,7 @@ export default function App() {
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {doctors.map((d, i) => {
+                    if (isRetired(d)) return null;
                     const color = getDoctorColor(i);
                     return (
                       <div key={d.id} className="flex items-center gap-1.5 border border-slate-200 rounded-lg pl-2 pr-1 py-1">
@@ -3514,6 +3539,7 @@ export default function App() {
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {doctors.map((d, i) => {
+                    if (isRetired(d)) return null;
                     const active = activeDoctorIds === null ? true : activeDoctorIds.includes(d.id);
                     const color = getDoctorColor(i);
                     return (
@@ -3635,7 +3661,7 @@ export default function App() {
               <EmptyState icon={UserCircle} title="ยังไม่มีแพทย์เดือนนี้" />
             ) : (
               <AdminUnavailablePanel
-                year={year} month={month} doctors={activeDoctors} allDoctors={doctors}
+                year={year} month={month} doctors={pickableDoctors} allDoctors={doctors}
                 unavailability={unavailability} effectiveSchedule={effectiveSchedule}
                 holidaySet={holidaySet} masterSchedule={masterSchedule} defaultDocId={currentDoctorId}
                 unavailabilityConfirmed={unavailabilityConfirmed} onToggleConfirmed={toggleUnavailabilityConfirmed}
@@ -3667,7 +3693,7 @@ export default function App() {
 
         {activeTab === 'marketplace' && (
           <MarketplaceTab
-            role={role} currentDoctorId={currentDoctorId} doctors={activeDoctors} getDoctor={getDoctor}
+            role={role} currentDoctorId={currentDoctorId} doctors={pickableDoctors} getDoctor={getDoctor}
             marketplace={marketplace} myAssignedDates={myAssignedDates} holidaySet={holidaySet}
             currentScheduleGenerated={schedulePublished}
             unavailability={unavailability} effectiveSchedule={effectiveSchedule} masterSchedule={masterSchedule}
@@ -3768,7 +3794,7 @@ export default function App() {
       {showMasterGen && genQueueState && (
         <MasterScheduleGenerator
           year={year} month={month}
-          doctors={doctors}
+          doctors={roster}
           activeDoctorIds={activeDoctorIds}
           holidays={holidays}
           // Where each queue stood per the REAL saved months before this
@@ -3782,7 +3808,7 @@ export default function App() {
 
       {showBatchGen && (
         <BatchGenerateModal
-          year={year} month={month} doctors={doctors}
+          year={year} month={month} doctors={roster}
           running={batchGenerating}
           onClose={() => { if (!batchGenerating) setShowBatchGen(false); }}
           onRun={async (sy, sm, ey, em) => {

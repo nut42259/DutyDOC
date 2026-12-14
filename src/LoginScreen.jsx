@@ -9,7 +9,7 @@ export default function LoginScreen({ doctors, onLogin }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const activeDoctors = doctors.filter(d => d);
+  const activeDoctors = doctors.filter(d => d.role !== 'retired');
 
   const handleLogin = async (e) => {
     e.preventDefault();

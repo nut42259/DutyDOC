@@ -132,11 +132,11 @@ export async function deleteDoctor(id) {
 
 export const DEFAULT_QUEUE_STATE = {
   // Pointers = index of NEXT person to assign in each loop
-  weekday: 0,   // next in WDQ (12-person loop), initial: after ณัฐพล → อารีรัตน์
-  h12: 0,       // next in H12Q (15-slot loop), initial: after ขนิษฐา2 → พสิษฐา
-  h3: 4,        // next in H3Q (11-person loop), initial: after วัทนี → ธนวรรณ
-  h4: 8,        // next in H3Q, separate pointer, initial: after พสิษฐา → ณัฐธิดา
-  h5: 6,        // next in H3Q, separate pointer, initial: after ณัชพล → สมิตา
+  weekday: 0,   // next in WDQ (11-person loop), initial: after ณัฐพล → อารีรัตน์
+  h12: 0,       // next in H12Q (14-slot loop), initial: after ขนิษฐา2 → พสิษฐา
+  h3: 3,        // next in H3Q (10-person loop), initial: after วัทนี → ธนวรรณ
+  h4: 7,        // next in H3Q, separate pointer, initial: after พสิษฐา → ณัฐธิดา
+  h5: 5,        // next in H3Q, separate pointer, initial: after ณัชพล → สมิตา
   // Queue order (stored by doctor id so roster changes don't silently break)
   WDQ: null,    // null = use default order from doctors table
   H12Q: null,

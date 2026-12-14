@@ -23,9 +23,9 @@ import { OpenNotesReminder } from './AdminNotes';
 
 // ─── Queue definitions ────────────────────────────────────────────────────────
 // Default loop order (by doctor NAME, resolved to id at runtime)
-export const DEFAULT_WDQ_NAMES  = ['อารีรัตน์','ชุติมา','กนกอร','ธัญลักษณ์','วัทนี','ธนวรรณ','ณัชพล','สมิตา','พสิษฐา','ณัฐธิดา','ขนิษฐา','ณัฐพล'];
-export const DEFAULT_H12Q_NAMES = ['พสิษฐา','ชุติมา','ณัชพล','ณัฐพล','กนกอร','ธัญลักษณ์','ณัฐธิดา','ขนิษฐา','ธนวรรณ','ณัชพล','ณัฐพล','วัทนี','สมิตา','ณัฐธิดา','ขนิษฐา'];
-export const DEFAULT_H3Q_NAMES  = ['ชุติมา','กนกอร','ธัญลักษณ์','วัทนี','ธนวรรณ','ณัชพล','สมิตา','พสิษฐา','ณัฐธิดา','ขนิษฐา','ณัฐพล'];
+export const DEFAULT_WDQ_NAMES  = ['อารีรัตน์','กนกอร','ธัญลักษณ์','วัทนี','ธนวรรณ','ณัชพล','สมิตา','พสิษฐา','ณัฐธิดา','ขนิษฐา','ณัฐพล'];
+export const DEFAULT_H12Q_NAMES = ['พสิษฐา','ณัชพล','ณัฐพล','กนกอร','ธัญลักษณ์','ณัฐธิดา','ขนิษฐา','ธนวรรณ','ณัชพล','ณัฐพล','วัทนี','สมิตา','ณัฐธิดา','ขนิษฐา'];
+export const DEFAULT_H3Q_NAMES  = ['กนกอร','ธัญลักษณ์','วัทนี','ธนวรรณ','ณัชพล','สมิตา','พสิษฐา','ณัฐธิดา','ขนิษฐา','ณัฐพล'];
 
 const THAI_MONTHS = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
 const WEEKDAY_LABELS = ['อา','จ','อ','พ','พฤ','ศ','ส'];
@@ -44,20 +44,13 @@ const LOOP_META = {
 export { ltFor, detectGroups };
 
 // Default per-doctor {active, start, end} availability for a month's
-// generation — active_docs get the whole month, EXCEPT ชุติมา, who is
-// permanently taken out of the queue rotation starting January 2027 onward
-// (admin request). Reusing the existing skip-in-rotation mechanism
-// (runQueue already passes over inactive doctors without disturbing
-// anyone else's pointer position) instead of removing her from the
-// WDQ/H12Q/H3Q arrays outright, which would shift every other doctor's
-// index and break continuity with prior months.
+// generation — every doctor passed in gets the whole month.
 export function buildDefaultAvail({ year, month, activeDocs }) {
   const n = daysInMonth(year, month);
   const startDate = isoDate(year, month, 1);
   const endDate = isoDate(year, month, n);
-  const excludedFromQueue = year >= 2027 ? new Set(['ชุติมา']) : new Set();
   const map = {};
-  activeDocs.forEach(d => { map[d.id] = { active: !excludedFromQueue.has(d.name.trim()), start: startDate, end: endDate }; });
+  activeDocs.forEach(d => { map[d.id] = { active: true, start: startDate, end: endDate }; });
   return map;
 }
 
@@ -259,7 +252,7 @@ export default function MasterScheduleGenerator({ year, month, doctors, activeDo
   // Doctor availability {id: {active, start, end}} — start/end are ISO dates.
   // Default built by buildDefaultAvail (shared so other consumers — the
   // queue-run-order live preview in App.jsx — replicate the exact same
-  // rules, e.g. ชุติมา's rotation exclusion, without a second hand-copy
+  // rules without a second hand-copy
   // that could silently drift). Admin can still flip anyone back to
   // "มีเวร" for a specific month here if ever needed — this only sets the
   // default this modal starts from.
