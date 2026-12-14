@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   Calendar as CalendarIcon, CalendarCheck, Users, Repeat, Bell, Plus, X, Check,
   ChevronLeft, ChevronRight, Settings, UserCircle, Trash2,
-  MessageCircle, Info, ArrowRightLeft, Tag, Shuffle, RotateCcw, LayoutDashboard, Download, FileText
+  MessageCircle, Info, ArrowRightLeft, Tag, Shuffle, RotateCcw, LayoutDashboard, Download, FileText, StickyNote
 } from 'lucide-react';
 import {
   getConfig, setConfig, getMonthData, setMonthData,
@@ -1133,198 +1133,290 @@ function buildQueueArrays(qs, doctors) {
   };
 }
 
+const LOOP_KEY_LIST = ['weekday', 'h12', 'h3', 'h4', 'h5'];
+// Who holds each loop's turns within one month, from its quota. Real quota is
+// complete ground truth (every legitimate skip already applied). Holiday
+// classification answers for any date, so a streak crossing a month boundary
+// (31 Dec – 3 Jan) counts with its true length, as it was generated.
+// Loops that don't occur in the month are absent from the result.
+function turnsInMonth(year, month, doctors, masterOriginal, holidays) {
+  const holidaySet = new Set(holidays);
+  const datesByType = classifyMonthDates(year, month, (date) => dayType(date, holidaySet) === 'holiday');
+  const turns = {};
+  LOOP_KEY_LIST.forEach(key => {
+    const dates = datesByType[key].filter(d => masterOriginal[d]).sort();
+    if (dates.length === 0) return;
+    const names = dates.map(d => doctors.find(doc => doc.id === masterOriginal[d])?.name ?? '?');
+    turns[key] = { dates, names, firstDate: dates[0], lastDate: dates[dates.length - 1] };
+  });
+  return turns;
+}
+
+// Each loop's most recent real turn BEFORE (year, month), read from the saved
+// quota of earlier months rather than queueState's stored lastDate, which has
+// proven stale. Fetched in batches so a loop with no recent history doesn't
+// need dozens of round-trips.
+async function findLastRealTurns(year, month, doctors, holidays) {
+  const holidaySet = new Set(holidays);
+  const isHoliday = (date) => dayType(date, holidaySet) === 'holiday';
+  const found = {};
+  const remaining = new Set(LOOP_KEY_LIST);
+  let y = year, m = month - 1;
+  if (m < 0) { m = 11; y -= 1; }
+  const BATCH = 12, MAX_BATCHES = 3; // up to 36 months back
+  for (let batch = 0; batch < MAX_BATCHES && remaining.size > 0; batch++) {
+    const keys = [], yms = [];
+    for (let i = 0; i < BATCH; i++) {
+      keys.push(monthKey(y, m));
+      yms.push([y, m]);
+      m -= 1; if (m < 0) { m = 11; y -= 1; }
+    }
+    const rows = await Promise.all(keys.map(k => getMonthData(k)));
+    for (let i = 0; i < rows.length && remaining.size > 0; i++) {
+      const data = rows[i];
+      if (!data) continue;
+      const [yy, mm] = yms[i];
+      const master = data.masterOriginal || data.masterSchedule || data.schedule || {};
+      const dbt = classifyMonthDates(yy, mm, isHoliday);
+      remaining.forEach(key => {
+        const datesOfType = dbt[key].filter(d => master[d]).sort();
+        if (datesOfType.length > 0) {
+          const lastDate = datesOfType[datesOfType.length - 1];
+          found[key] = { date: lastDate, name: doctors.find(d => d.id === master[lastDate])?.name ?? '?' };
+        }
+      });
+      [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
+    }
+  }
+  // Whatever's still unresolved predates this app's own records (the earliest
+  // saved month is well short of 36 months back for a rare loop like h5) — but
+  // the queue still remembers: queueState.lastDate[key] plus whoever sits one
+  // slot before the current pointer.
+  if (remaining.size > 0) {
+    const qs = await getQueueState();
+    const { WDQ, H12Q, H3Q } = buildQueueArrays(qs, doctors);
+    const queueMap = { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q };
+    remaining.forEach(key => {
+      const lastDateStr = qs.lastDate?.[key];
+      if (!lastDateStr) return;
+      const q = queueMap[key];
+      const id = q[((qs[key] - 1) % q.length + q.length) % q.length];
+      found[key] = { date: lastDateStr, name: doctors.find(d => d.id === id)?.name ?? '?' };
+    });
+  }
+  return found;
+}
+
+// "เดือนต่อไปเริ่มที่" — real next-month quota if it's already been
+// generated (ground truth); otherwise a LIVE preview of "what would
+// จัดโควต้าเวร produce right now," by literally re-running the real
+// generation algorithm (generateSchedule/buildDefaultAvail — the exact
+// same code MasterScheduleGenerator uses, not a reimplementation) seeded
+// with the CURRENT live queue pointers and debt. This is what makes it
+// genuinely skip-aware — debt-priority draining, per-month active-doctor
+// lists, the ชุติมา 2027+ rotation exclusion — all apply automatically,
+// because it's the real algorithm, not a guess — while staying immune to
+// any manual edit made to a saved schedule after the fact, since it never
+// reads masterOriginal for months it simulates.
+//
+// Phase 1: search forward through REAL data, month by month, for each
+// type's first occurrence — a type not occurring in the IMMEDIATE next
+// month (h3/h4/h5 don't happen every month) doesn't mean no real data
+// exists at all; it might simply be a few months further out, and that
+// real month must be checked before ever falling back to simulation
+// (checking only the immediate next month and simulating everything
+// past it produced a wrong answer whenever a later month already had
+// real data the simulation didn't know to defer to). Stops as soon as a
+// month has NO real quota at all — the frontier, since months are always
+// generated in order, so nothing past it can have real data either.
+// Phase 2: simulate forward from that frontier for whatever's left.
+async function findNextTurns(year, month, doctors, holidays) {
+  const holidaySet = new Set(holidays);
+  const isHoliday = (date) => dayType(date, holidaySet) === 'holiday';
+  const found = {};
+  const remaining = new Set(['weekday', 'h12', 'h3', 'h4', 'h5']);
+
+  let y = month === 11 ? year + 1 : year, m = (month + 1) % 12;
+  for (let i = 0; i < 24 && remaining.size > 0; i++) {
+    const monthData = await getMonthData(monthKey(y, m));
+    const master = monthData ? (monthData.masterOriginal || monthData.masterSchedule || monthData.schedule || {}) : {};
+    if (Object.keys(master).length === 0) break; // frontier — simulation starts here
+    const dbt = classifyMonthDates(y, m, isHoliday);
+    remaining.forEach(key => {
+      const dates = dbt[key].filter(d => master[d]).sort();
+      if (dates.length > 0) found[key] = { date: dates[0], name: doctors.find(d => d.id === master[dates[0]])?.name ?? '?' };
+    });
+    [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
+    m += 1; if (m > 11) { m = 0; y += 1; }
+  }
+
+  if (remaining.size > 0) {
+    // Simulation starts at the frontier month (y, m) — seed it from
+    // where the queue stood per the REAL months before that, not the
+    // shared live pointers, which are wherever the last generation
+    // (possibly of a month since cleared and redone) left them.
+    const live = await getQueueState();
+    const { WDQ, H12Q, H3Q } = buildQueueArrays(live, doctors);
+    const { state: qs } = await deriveQueueStateBefore({
+      year: y, month: m, getMonthData, liveState: live, defaultState: DEFAULT_QUEUE_STATE, isHolidayDate: isHoliday,
+      queues: { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q },
+    });
+    let qp = { weekday: qs.weekday, h12: qs.h12, h3: qs.h3, h4: qs.h4, h5: qs.h5 };
+    let debt = JSON.parse(JSON.stringify(qs.debt || {}));
+    for (let i = 0; i < 24 && remaining.size > 0; i++) {
+      const monthData = await getMonthData(monthKey(y, m));
+      const activeIds = monthData && monthData.activeDoctorIds !== undefined ? monthData.activeDoctorIds : null;
+      const activeDocs = activeIds === null ? doctors : doctors.filter(d => activeIds.includes(d.id));
+      const avail = buildDefaultAvail({ year: y, month: m, activeDocs });
+      const result = generateSchedule({ year: y, month: m, isHoliday, avail, WDQ, H12Q, H3Q, qp, debt });
+      const dbt = classifyMonthDates(y, m, isHoliday);
+      remaining.forEach(key => {
+        const dates = dbt[key].filter(d => result.schedule[d]).sort();
+        if (dates.length > 0) found[key] = { date: dates[0], name: doctors.find(d => d.id === result.schedule[dates[0]])?.name ?? '?' };
+      });
+      [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
+      qp = result.newQp;
+      debt = result.remainingDebt;
+      m += 1; if (m > 11) { m = 0; y += 1; }
+    }
+    // Whoever's left after 24 simulated months (h3/h4/h5 need an actual
+    // long holiday streak to fire, and the holiday calendar is only
+    // ever filled in a handful of months ahead — a real streak that far
+    // out simply isn't knowable yet) still HAS a real answer: the queue
+    // never stopped remembering their turn just because no eligible
+    // month showed up to consume it. Report that name with no date
+    // (uncertain: true) instead of silently omitting the box, which
+    // reads as data having vanished rather than "not due yet."
+    const queueMap = { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q };
+    remaining.forEach(key => {
+      const q = queueMap[key];
+      const id = q[qp[key] % q.length];
+      found[key] = { date: null, name: doctors.find(d => d.id === id)?.name ?? '?', uncertain: true };
+    });
+  }
+  return found;
+}
+
+// The "โควต้าเวร" table printed under the saved schedule image, for all five
+// loops: who ended last time, who is next up, and who ends this month. "Next
+// up" is this month's first turn; for a loop with no day this month it's the
+// next one to come (date unknown if no such holiday is in the calendar yet),
+// and `end` is null. Same data and 1/2 labelling as the "วิธีการรันคิวเวร"
+// panel. null when the month has no quota at all.
+async function buildQuotaFooter({ year, month, doctors, holidays, masterOriginal }) {
+  const turns = turnsInMonth(year, month, doctors, masterOriginal, holidays);
+  if (Object.keys(turns).length === 0) return null;
+  const [last, next] = await Promise.all([
+    findLastRealTurns(year, month, doctors, holidays),
+    LOOP_KEY_LIST.some(k => !turns[k]) ? findNextTurns(year, month, doctors, holidays) : {},
+  ]);
+  // A date more than half a year away gets its year, or "15 เม.ย." (last
+  // April) would read as the coming one.
+  const short = (iso) => {
+    const y = Number(iso.slice(0, 4)), m = Number(iso.slice(5, 7)) - 1;
+    const far = Math.abs((year - y) * 12 + (month - m)) > 6;
+    return `${Number(iso.slice(8))} ${THAI_MONTHS_SHORT[m]}${far ? ` ${String(y + 543).slice(-2)}` : ''}`;
+  };
+  const rows = LOOP_KEY_LIST.map(key => {
+    const tm = turns[key], lr = last[key], nx = tm ? null : next[key];
+    const names = tm ? tm.names : nx ? [nx.name] : [];
+    const chain = resolveChain(key, [...(lr ? [lr.name] : []), ...names]);
+    const label = (i) => {
+      const at = (lr ? 1 : 0) + i;
+      return chain[at] != null ? occurrenceLabelAt(key, chain[at]) : names[i];
+    };
+    const firstDate = tm ? tm.firstDate : nx?.date;
+    return {
+      key,
+      last: lr ? { name: chain[0] != null ? occurrenceLabelAt(key, chain[0]) : lr.name, date: short(lr.date) } : { name: '-', date: '' },
+      first: names.length ? { name: label(0), date: firstDate ? short(firstDate) : '' } : { name: '-', date: '' },
+      end: tm ? { name: label(names.length - 1), date: short(tm.lastDate) } : null,
+    };
+  });
+  return { rows };
+}
+
+// Export-only layout: fixed pixel line-heights and no flex centering, which
+// html2canvas renders reliably (see CalendarGrid's name pill).
+function QuotaFooter({ data }) {
+  return (
+    <div className="mt-2.5 border-t border-slate-300 pt-1.5 text-[9px] leading-[14px] text-slate-600">
+      <p className="text-[10.5px] font-bold text-teal-700">
+        โควต้าเวร <span className="text-[8.5px] font-normal text-slate-400">ลำดับคิวตามโควต้า - ตารางจริงด้านบนอาจต่างจากนี้จากการ แลกเวร / แจ้งวันไม่สะดวกอยู่เวร เป็นต้น</span>
+      </p>
+      <table className="w-full border-collapse mt-1.5">
+        <thead>
+          <tr className="text-left text-slate-500">
+            {['', 'ล่าสุดจบที่', 'คิวถัดไปเริ่มที่', 'เดือนนี้จบที่'].map((h, i) => <th key={i} className="font-semibold text-left border-b border-slate-200 px-1 py-0.5">{h}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {data.rows.map((r, i) => (
+            <tr key={r.key}>
+              <td className="border-b border-slate-100 px-1 py-0.5 font-semibold text-slate-800 whitespace-nowrap">{i + 1}. เวร{QUEUE_LOOP_LABELS[r.key]}</td>
+              {(r.end ? [r.last, r.first, r.end] : [r.last, r.first]).map((c, j) => (
+                <td key={j} className="border-b border-slate-100 px-1 py-0.5 whitespace-nowrap">
+                  <b className={j === 0 ? 'text-slate-500' : 'text-slate-800'}>{c.name}</b> <span className="text-slate-400">{c.date}</span>
+                </td>
+              ))}
+              {!r.end && <td className="border-b border-slate-100 px-1 py-0.5 text-slate-400 whitespace-nowrap">ไม่มีในเดือนนี้</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// Admin's free text for one month, printed at the bottom of the saved image.
+// Mounted only while open, so it always starts from the current text.
+function ImageNoteModal({ initialText, onSave, onClose }) {
+  const [text, setText] = useState(initialText);
+  const [saving, setSaving] = useState(false);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+      <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-5 font-body">
+        <h3 className="font-display font-semibold text-slate-800 text-lg mb-1">โน้ตท้ายตาราง</h3>
+        <p className="text-xs text-slate-500 mb-3">ข้อความนี้แสดงใต้ตารางเวรของเดือนนี้ และอยู่ท้ายรูปเมื่อกด Save to JPG</p>
+        <textarea autoFocus rows={4} maxLength={500} value={text} onChange={e => setText(e.target.value)}
+          placeholder="พิมพ์ข้อความ เช่น ประกาศหรือข้อควรจำของเดือนนี้"
+          className="w-full text-sm border border-slate-200 rounded-lg px-3 py-2 resize-y focus:outline-none focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10" />
+        <p className="text-[10px] text-slate-400 text-right mb-3">{text.length}/500</p>
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose} className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 transition-colors">ยกเลิก</button>
+          <button disabled={saving} onClick={async () => { setSaving(true); await onSave(text.trim()); }}
+            className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-teal-600 hover:bg-teal-700 disabled:opacity-50 transition-colors">{saving ? 'กำลังบันทึก…' : 'บันทึก'}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Merges the static rotation reference (for recheck) with this month's
 // actual start/end doctor per loop (previously a separate admin-only
 // "สรุปคิวเดือนนี้" block) into one panel, visible to admin and doctors alike.
 function QueueRunOrderSummary({ year, month, doctors, masterOriginal, holidays }) {
-  const holidaySetAll = new Set(holidays);
-  // Answers for ANY date, not just this month's — needed so a holiday
-  // streak crossing a month boundary (e.g. 31 Dec – 3 Jan) is classified as
-  // one continuous group using its true length, matching how it was
-  // actually generated (see MasterScheduleGenerator's detectGroups).
-  const isHolidayDate = (date) => dayType(date, holidaySetAll) === 'holiday';
-
-  const datesByType = classifyMonthDates(year, month, isHolidayDate);
-  const nextCalMonth = month === 11 ? { y: year + 1, m: 0 } : { y: year, m: month + 1 };
-
   // "ล่าสุดจบที่"/"เดือนนี้เริ่มที่"/"เดือนนี้จบที่" — REAL quota data, which
   // is complete ground truth for any month it's been generated for
   // (including every legitimate skip: debt priority, per-month active-
   // doctor lists, etc. — the real algorithm already applied all of that).
-  const thisMonth = {};
-  ['weekday', 'h12', 'h3', 'h4', 'h5'].forEach(key => {
-    const datesThisMonth = datesByType[key].filter(d => masterOriginal[d]).sort();
-    if (datesThisMonth.length > 0) {
-      const names = datesThisMonth.map(d => doctors.find(doc => doc.id === masterOriginal[d])?.name ?? '?');
-      thisMonth[key] = { dates: datesThisMonth, names, firstDate: datesThisMonth[0], lastDate: datesThisMonth[datesThisMonth.length - 1] };
-    }
-  });
+  const thisMonth = turnsInMonth(year, month, doctors, masterOriginal, holidays);
 
-  // "ล่าสุดจบที่" — the real most-recent assignment per loop, found by
-  // actually reading past months' saved schedules (starting from the month
-  // being viewed and walking backward) rather than trusting queueState's
-  // stored lastDate, which has proven stale/wrong. Fetched in batches so a
-  // loop type with no recent history doesn't require dozens of round-trips.
+  // "ล่าสุดจบที่" — see findLastRealTurns.
   const [lastReal, setLastReal] = useState(null);
   useEffect(() => {
     let cancelled = false;
     setLastReal(null);
-    const holidaySet = new Set(holidays);
-    const isHoliday = (date) => dayType(date, holidaySet) === 'holiday';
-    (async () => {
-      const found = {};
-      const remaining = new Set(['weekday', 'h12', 'h3', 'h4', 'h5']);
-      let y = year, m = month - 1;
-      if (m < 0) { m = 11; y -= 1; }
-      const BATCH = 12, MAX_BATCHES = 3; // up to 36 months back
-      for (let batch = 0; batch < MAX_BATCHES && remaining.size > 0 && !cancelled; batch++) {
-        const keys = [], yms = [];
-        for (let i = 0; i < BATCH; i++) {
-          keys.push(monthKey(y, m));
-          yms.push([y, m]);
-          m -= 1; if (m < 0) { m = 11; y -= 1; }
-        }
-        const rows = await Promise.all(keys.map(k => getMonthData(k)));
-        for (let i = 0; i < rows.length && remaining.size > 0; i++) {
-          const data = rows[i];
-          if (!data) continue;
-          const [yy, mm] = yms[i];
-          const master = data.masterOriginal || data.masterSchedule || data.schedule || {};
-          const dbt = classifyMonthDates(yy, mm, isHoliday);
-          remaining.forEach(key => {
-            const datesOfType = dbt[key].filter(d => master[d]).sort();
-            if (datesOfType.length > 0) {
-              const lastDate = datesOfType[datesOfType.length - 1];
-              found[key] = { date: lastDate, name: doctors.find(d => d.id === master[lastDate])?.name ?? '?' };
-            }
-          });
-          [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
-        }
-      }
-      // Whatever's still unresolved after 36 months of saved data predates
-      // this app's own records (the earliest saved month is well short of
-      // 36 months back for a rare loop like h5) — but the queue itself
-      // still remembers: queueState.lastDate[key] + "whoever sits one slot
-      // before the current pointer" is exactly who last held that loop's
-      // turn, even with no month_data row to read it back from.
-      if (remaining.size > 0 && !cancelled) {
-        const qs = await getQueueState();
-        if (cancelled) return;
-        const WDQ = resolveQueue(qs.WDQ ?? DEFAULT_WDQ_NAMES, doctors);
-        const H12Q = resolveQueue(qs.H12Q ?? DEFAULT_H12Q_NAMES, doctors);
-        const H3Q = resolveQueue(qs.H3Q ?? DEFAULT_H3Q_NAMES, doctors);
-        const queueMap = { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q };
-        remaining.forEach(key => {
-          const lastDateStr = qs.lastDate?.[key];
-          if (!lastDateStr) return;
-          const q = queueMap[key];
-          const ptr = qs[key];
-          const lastIdx = ((ptr - 1) % q.length + q.length) % q.length;
-          const id = q[lastIdx];
-          found[key] = { date: lastDateStr, name: doctors.find(d => d.id === id)?.name ?? '?' };
-        });
-      }
-      if (!cancelled) setLastReal(found);
-    })();
+    findLastRealTurns(year, month, doctors, holidays).then(found => { if (!cancelled) setLastReal(found); });
     return () => { cancelled = true; };
   }, [year, month, doctors, holidays]);
 
-  // "เดือนต่อไปเริ่มที่" — real next-month quota if it's already been
-  // generated (ground truth); otherwise a LIVE preview of "what would
-  // จัดโควต้าเวร produce right now," by literally re-running the real
-  // generation algorithm (generateSchedule/buildDefaultAvail — the exact
-  // same code MasterScheduleGenerator uses, not a reimplementation) seeded
-  // with the CURRENT live queue pointers and debt. This is what makes it
-  // genuinely skip-aware — debt-priority draining, per-month active-doctor
-  // lists, the ชุติมา 2027+ rotation exclusion — all apply automatically,
-  // because it's the real algorithm, not a guess — while staying immune to
-  // any manual edit made to a saved schedule after the fact, since it never
-  // reads masterOriginal for months it simulates.
-  //
-  // Phase 1: search forward through REAL data, month by month, for each
-  // type's first occurrence — a type not occurring in the IMMEDIATE next
-  // month (h3/h4/h5 don't happen every month) doesn't mean no real data
-  // exists at all; it might simply be a few months further out, and that
-  // real month must be checked before ever falling back to simulation
-  // (checking only the immediate next month and simulating everything
-  // past it produced a wrong answer whenever a later month already had
-  // real data the simulation didn't know to defer to). Stops as soon as a
-  // month has NO real quota at all — the frontier, since months are always
-  // generated in order, so nothing past it can have real data either.
-  // Phase 2: simulate forward from that frontier for whatever's left.
+  // "เดือนต่อไปเริ่มที่" — see findNextTurns.
   const [nextResult, setNextResult] = useState(undefined); // undefined = loading
   useEffect(() => {
     let cancelled = false;
     setNextResult(undefined);
-    (async () => {
-      const holidaySet = new Set(holidays);
-      const isHoliday = (date) => dayType(date, holidaySet) === 'holiday';
-      const found = {};
-      const remaining = new Set(['weekday', 'h12', 'h3', 'h4', 'h5']);
-
-      let y = nextCalMonth.y, m = nextCalMonth.m;
-      for (let i = 0; i < 24 && remaining.size > 0 && !cancelled; i++) {
-        const monthData = await getMonthData(monthKey(y, m));
-        if (cancelled) return;
-        const master = monthData ? (monthData.masterOriginal || monthData.masterSchedule || monthData.schedule || {}) : {};
-        if (Object.keys(master).length === 0) break; // frontier — simulation starts here
-        const dbt = classifyMonthDates(y, m, isHoliday);
-        remaining.forEach(key => {
-          const dates = dbt[key].filter(d => master[d]).sort();
-          if (dates.length > 0) found[key] = { date: dates[0], name: doctors.find(d => d.id === master[dates[0]])?.name ?? '?' };
-        });
-        [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
-        m += 1; if (m > 11) { m = 0; y += 1; }
-      }
-
-      if (remaining.size > 0 && !cancelled) {
-        // Simulation starts at the frontier month (y, m) — seed it from
-        // where the queue stood per the REAL months before that, not the
-        // shared live pointers, which are wherever the last generation
-        // (possibly of a month since cleared and redone) left them.
-        const live = await getQueueState();
-        if (cancelled) return;
-        const { WDQ, H12Q, H3Q } = buildQueueArrays(live, doctors);
-        const { state: qs } = await deriveQueueStateBefore({
-          year: y, month: m, getMonthData, liveState: live, defaultState: DEFAULT_QUEUE_STATE, isHolidayDate: isHoliday,
-          queues: { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q },
-        });
-        if (cancelled) return;
-        let qp = { weekday: qs.weekday, h12: qs.h12, h3: qs.h3, h4: qs.h4, h5: qs.h5 };
-        let debt = JSON.parse(JSON.stringify(qs.debt || {}));
-        for (let i = 0; i < 24 && remaining.size > 0 && !cancelled; i++) {
-          const monthData = await getMonthData(monthKey(y, m));
-          const activeIds = monthData && monthData.activeDoctorIds !== undefined ? monthData.activeDoctorIds : null;
-          const activeDocs = activeIds === null ? doctors : doctors.filter(d => activeIds.includes(d.id));
-          const avail = buildDefaultAvail({ year: y, month: m, activeDocs });
-          const result = generateSchedule({ year: y, month: m, isHoliday, avail, WDQ, H12Q, H3Q, qp, debt });
-          const dbt = classifyMonthDates(y, m, isHoliday);
-          remaining.forEach(key => {
-            const dates = dbt[key].filter(d => result.schedule[d]).sort();
-            if (dates.length > 0) found[key] = { date: dates[0], name: doctors.find(d => d.id === result.schedule[dates[0]])?.name ?? '?' };
-          });
-          [...remaining].forEach(key => { if (found[key]) remaining.delete(key); });
-          qp = result.newQp;
-          debt = result.remainingDebt;
-          m += 1; if (m > 11) { m = 0; y += 1; }
-        }
-        // Whoever's left after 24 simulated months (h3/h4/h5 need an actual
-        // long holiday streak to fire, and the holiday calendar is only
-        // ever filled in a handful of months ahead — a real streak that far
-        // out simply isn't knowable yet) still HAS a real answer: the queue
-        // never stopped remembering their turn just because no eligible
-        // month showed up to consume it. Report that name with no date
-        // (uncertain: true) instead of silently omitting the box, which
-        // reads as data having vanished rather than "not due yet."
-        const queueMap = { weekday: WDQ, h12: H12Q, h3: H3Q, h4: H3Q, h5: H3Q };
-        remaining.forEach(key => {
-          const q = queueMap[key];
-          const id = q[qp[key] % q.length];
-          found[key] = { date: null, name: doctors.find(d => d.id === id)?.name ?? '?', uncertain: true };
-        });
-      }
-      if (!cancelled) setNextResult(found);
-    })();
+    findNextTurns(year, month, doctors, holidays).then(found => { if (!cancelled) setNextResult(found); });
     return () => { cancelled = true; };
   }, [year, month, doctors, holidays]);
 
@@ -1703,6 +1795,11 @@ export default function App() {
   // which doctors see the schedule and the yellow bars mark whatever changed
   // since the latest confirm.
   const [scheduleConfirm, setScheduleConfirm] = useState(null);
+  // Admin's free text for this month's schedule image (month_data.imageNote).
+  const [imageNote, setImageNote] = useState('');
+  const [noteModalOpen, setNoteModalOpen] = useState(false);
+  // Filled only while saving the image (see saveCurrentScheduleImage).
+  const [quotaFooter, setQuotaFooter] = useState(null);
   const [unavailability, setUnavailability] = useState({});
   const [unavailabilityConfirmed, setUnavailabilityConfirmed] = useState([]);
   const [activeDoctorIds, setActiveDoctorIds] = useState(null); // null = everyone active
@@ -1751,6 +1848,17 @@ export default function App() {
     // captures the DOM — a single rAF (or none) risks the capture
     // happening before the browser has applied it.
     setSavingScheduleImage(true);
+    let footerFailed = false;
+    try {
+      // Built before the capture (not by a component that loads on mount), so
+      // it's guaranteed to be on screen when html2canvas runs.
+      const stored = (await getMonthData(monthKey(year, month))) || {};
+      setImageNote(stored.imageNote || '');
+      setQuotaFooter(await buildQuotaFooter({ year, month, doctors, holidays, masterOriginal: stored.masterOriginal || stored.masterSchedule || {} }));
+    } catch (e) {
+      console.error('quota footer failed', e);
+      footerFailed = true;
+    }
     try {
       const mk = monthKey(year, month);
       const raw = (await getMonthData(mk)) || {};
@@ -1799,12 +1907,13 @@ export default function App() {
       link.href = canvas.toDataURL('image/jpeg', 0.92);
       link.download = `${year + 543}_${pad2(month + 1)}.jpg`;
       link.click();
-      showToast('บันทึกรูปภาพเรียบร้อย');
+      showToast(footerFailed ? 'บันทึกรูปแล้ว แต่ใส่รายละเอียดคิวโควต้าไม่สำเร็จ ลองกดอีกครั้ง' : 'บันทึกรูปภาพเรียบร้อย');
     } catch {
       showToast('บันทึกรูปภาพไม่สำเร็จ ลองอีกครั้ง');
     } finally {
       setSavingScheduleImage(false);
       setSaveStamp(null);
+      setQuotaFooter(null);
     }
   };
 
@@ -2110,7 +2219,7 @@ export default function App() {
       if (!data) {
         setMasterSchedule({}); setMasterOriginal({}); setCurrentSchedule({}); setCurrentScheduleGenerated(false); setScheduleStale(false); setScheduleViolations([]);
         setScheduleOverrides({}); setUnavailability(mergedUnavail); setUnavailabilityConfirmed([]); setActiveDoctorIds(null);
-        setMonthQueueSnapshot(null); setScheduleConfirm(null);
+        setMonthQueueSnapshot(null); setScheduleConfirm(null); setImageNote('');
       } else {
         const master = data.masterSchedule || data.schedule || {}; // data.schedule = legacy fallback
         setMasterSchedule(master);
@@ -2128,6 +2237,7 @@ export default function App() {
         setActiveDoctorIds(data.activeDoctorIds !== undefined ? data.activeDoctorIds : null);
         setMonthQueueSnapshot(data.queueStateBeforeGen || null);
         setScheduleConfirm(data.scheduleConfirm || null);
+        setImageNote(data.imageNote || '');
       }
     })();
   }, [year, month, queueState]);
@@ -3182,6 +3292,15 @@ export default function App() {
                   )}
                 </div>
               )}
+              {role === 'admin' && showSchedule && (
+                <button
+                  onClick={() => setNoteModalOpen(true)}
+                  className="flex items-center gap-1.5 text-sm font-medium text-teal-700 hover:bg-teal-50 px-3 py-2 rounded-lg transition-colors border border-teal-200"
+                >
+                  <StickyNote size={14} /> โน้ตท้ายตาราง
+                  {imageNote && <span className="w-1.5 h-1.5 rounded-full bg-teal-500" />}
+                </button>
+              )}
               {showSchedule && (
                 <button
                   onClick={saveCurrentScheduleImage}
@@ -3266,6 +3385,12 @@ export default function App() {
                     compact={savingScheduleImage}
                     changedDates={yellowBars}
                   />
+                  {savingScheduleImage && quotaFooter && <QuotaFooter data={quotaFooter} />}
+                  {imageNote && (
+                    <p className="mt-2 text-[10px] leading-[15px] text-slate-700 whitespace-pre-wrap break-words border border-slate-200 bg-slate-50 rounded-md px-2 py-1.5">
+                      <b>หมายเหตุ:</b> {imageNote}
+                    </p>
+                  )}
                   {savingScheduleImage && saveStamp && (
                     <p className="text-[10px] text-slate-400 text-center mt-2">
                       อัพเดทครั้งที่ {saveStamp.count} วันที่ {saveStamp.dateStr} เวลา {saveStamp.timeStr} น.
@@ -3596,6 +3721,19 @@ export default function App() {
         onCancel={() => setPendingAdjacentAssign(null)}
         onConfirm={() => { applyManualAssignCurrent(pendingAdjacentAssign.date, pendingAdjacentAssign.docId); setPendingAdjacentAssign(null); }}
       />
+
+      {noteModalOpen && (
+        <ImageNoteModal
+          initialText={imageNote}
+          onClose={() => setNoteModalOpen(false)}
+          onSave={async (text) => {
+            await saveMonth({ imageNote: text });
+            setImageNote(text);
+            setNoteModalOpen(false);
+            showToast('บันทึกโน้ตแล้ว');
+          }}
+        />
+      )}
 
       <ConfirmModal
         open={confirmState?.type === 'confirm-schedule'}
